@@ -88,6 +88,10 @@
 
 #include <appearances.pb.h>
 
+#ifdef FEATURE_EXTENSIONS
+	#include "extensions/extensions.hpp"
+#endif
+
 std::vector<std::weak_ptr<Creature>> checkCreatureLists[EVENT_CREATURECOUNT];
 size_t checkCreatureSizes[EVENT_CREATURECOUNT] = {}; // Track sizes for reserve
 
@@ -633,6 +637,7 @@ void Game::start(ServiceManager* manager) {
 	const tm* tms = localtime(&now);
 	int minutes = tms->tm_min;
 	lightHour = (minutes * LIGHT_DAY_LENGTH) / 60;
+	naturalLightHour = lightHour;
 
 	g_dispatcher().scheduleEvent(
 		EVENT_MS + 1000, [this] { createFiendishMonsters(); }, "Game::createFiendishMonsters"
@@ -745,6 +750,9 @@ void Game::setGameState(GameState_t newState) {
 		}
 
 		case GAME_STATE_SHUTDOWN: {
+#ifdef FEATURE_EXTENSIONS
+			g_extensions().runShutdown();
+#endif
 			g_globalEvents().save();
 			g_globalEvents().shutdown();
 
@@ -3539,6 +3547,8 @@ ReturnValue Game::internalCollectManagedItems(const std::shared_ptr<Player> &pla
 		return RETURNVALUE_NOTPOSSIBLE;
 	}
 
+	player->markManagedItemActivity();
+
 	// Send money to the bank
 	if (g_configManager().getBoolean(AUTOBANK)) {
 		if (item->getID() == ITEM_GOLD_COIN || item->getID() == ITEM_PLATINUM_COIN || item->getID() == ITEM_CRYSTAL_COIN) {
@@ -5465,7 +5475,7 @@ void Game::playerRequestTrade(uint32_t playerId, const Position &pos, uint8_t st
 		return;
 	}
 
-	if (!g_callbacks().checkCallback(EventCallback_t::playerOnTradeRequest, &EventCallback::playerOnTradeRequest, player, tradePartner, tradeItem)) {
+	if (!g_callbacks().checkCallback<EventCallback_t::playerOnTradeRequest>(player, tradePartner, tradeItem)) {
 		return;
 	}
 
@@ -8699,6 +8709,10 @@ void Game::applyOffensiveCharmRune(
 void Game::applyManaLeech(
 	const std::shared_ptr<Player> &attackerPlayer, const std::shared_ptr<Monster> &targetMonster, const std::shared_ptr<Creature> &target, const CombatDamage &damage, const int32_t &realDamage
 ) const {
+	if (attackerPlayer->getMana() >= attackerPlayer->getMaxMana()) {
+		return;
+	}
+
 	// Wheel of destiny bonus - mana leech chance and amount
 	auto wheelLeechChance = attackerPlayer->wheel()->checkDrainBodyLeech(target, SKILL_MANA_LEECH_CHANCE);
 	auto wheelLeechAmount = attackerPlayer->wheel()->checkDrainBodyLeech(target, SKILL_MANA_LEECH_AMOUNT);
@@ -8728,13 +8742,19 @@ void Game::applyManaLeech(
 	tmpDamage.primary.type = COMBAT_MANADRAIN;
 	tmpDamage.primary.value = calculateLeechAmount(realDamage, manaSkill, affected);
 
-	Combat::doCombatMana(nullptr, attackerPlayer, tmpDamage, tmpParams);
+	if (tmpDamage.primary.value > 0 && attackerPlayer->getMana() < attackerPlayer->getMaxMana()) {
+		Combat::doCombatMana(nullptr, attackerPlayer, tmpDamage, tmpParams);
+	}
 }
 
 // Life leech
 void Game::applyLifeLeech(
 	const std::shared_ptr<Player> &attackerPlayer, const std::shared_ptr<Monster> &targetMonster, const std::shared_ptr<Creature> &target, const CombatDamage &damage, const int32_t &realDamage
 ) const {
+	if (attackerPlayer->getHealth() >= attackerPlayer->getMaxHealth()) {
+		return;
+	}
+
 	// Wheel of destiny bonus - life leech chance and amount
 	auto wheelLeechChance = attackerPlayer->wheel()->checkDrainBodyLeech(target, SKILL_LIFE_LEECH_CHANCE);
 	auto wheelLeechAmount = attackerPlayer->wheel()->checkDrainBodyLeech(target, SKILL_LIFE_LEECH_AMOUNT);
@@ -8770,7 +8790,7 @@ void Game::applyLifeLeech(
 		}
 	}
 
-	if (tmpDamage.primary.value > 0) {
+	if (tmpDamage.primary.value > 0 && attackerPlayer->getHealth() < attackerPlayer->getMaxHealth()) {
 		Combat::doCombatHealth(nullptr, attackerPlayer, tmpDamage, tmpParams);
 	}
 }
@@ -9173,12 +9193,74 @@ void Game::checkImbuementsAndSereneStatus() {
 	}
 }
 
-void Game::checkLight() {
-	lightHour += lightHourDelta;
-
-	if (lightHour > LIGHT_DAY_LENGTH) {
-		lightHour -= LIGHT_DAY_LENGTH;
+void Game::setForcedLight(ForcedLight_t mode) {
+	if (forcedLight == mode) {
+		return;
 	}
+	forcedLight = mode;
+	if (forcedLight == FORCED_LIGHT_NONE) {
+		syncLightToNaturalTime();
+	} else {
+		applyForcedLight(false);
+	}
+}
+
+void Game::applyForcedLight(bool notifyPeriodChange) {
+	const bool forceNight = forcedLight == FORCED_LIGHT_NIGHT;
+	const auto targetLevel = static_cast<uint8_t>(forceNight ? LIGHT_LEVEL_NIGHT : LIGHT_LEVEL_DAY);
+	const bool lightChange = lightLevel != targetLevel;
+
+	lightHour = forceNight ? FORCED_NIGHT_LIGHT_HOUR : FORCED_DAY_LIGHT_HOUR;
+	lightLevel = targetLevel;
+	lightState = forceNight ? LIGHT_STATE_NIGHT : LIGHT_STATE_DAY;
+
+	broadcastLight(lightChange, notifyPeriodChange);
+}
+
+void Game::syncLightToNaturalTime() {
+	lightHour = naturalLightHour;
+	const bool daytime = lightHour >= SUNRISE && lightHour < SUNSET;
+	lightLevel = static_cast<uint8_t>(daytime ? LIGHT_LEVEL_DAY : LIGHT_LEVEL_NIGHT);
+	lightState = daytime ? LIGHT_STATE_DAY : LIGHT_STATE_NIGHT;
+	broadcastLight(true, false);
+}
+
+void Game::setWorldTime(int32_t minutes) {
+	naturalLightHour = ((minutes % LIGHT_DAY_LENGTH) + LIGHT_DAY_LENGTH) % LIGHT_DAY_LENGTH;
+	forcedLight = FORCED_LIGHT_NONE;
+	syncLightToNaturalTime();
+}
+
+void Game::broadcastLight(bool sendLight, bool notifyPeriodChange) {
+	const LightInfo lightInfo = getWorldLightInfo();
+
+	for ([[maybe_unused]] const auto &[mapPlayerId, mapPlayer] : getPlayers()) {
+		if (sendLight) {
+			mapPlayer->sendWorldLight(lightInfo);
+		}
+		mapPlayer->sendTibiaTime(lightHour);
+	}
+
+	if (notifyPeriodChange && currentLightState != lightState) {
+		currentLightState = lightState;
+		for (const auto &[eventName, globalEvent] : g_globalEvents().getEventMap(GLOBALEVENT_PERIODCHANGE)) {
+			globalEvent->executePeriodChange(lightState, lightInfo);
+		}
+	}
+}
+
+void Game::checkLight() {
+	naturalLightHour += lightHourDelta;
+	if (naturalLightHour > LIGHT_DAY_LENGTH) {
+		naturalLightHour -= LIGHT_DAY_LENGTH;
+	}
+
+	if (forcedLight != FORCED_LIGHT_NONE) {
+		applyForcedLight(true);
+		return;
+	}
+
+	lightHour = naturalLightHour;
 
 	if (std::abs(lightHour - SUNRISE) < 2 * lightHourDelta) {
 		lightState = LIGHT_STATE_SUNRISE;
@@ -9214,24 +9296,7 @@ void Game::checkLight() {
 		lightLevel = newLightLevel;
 	}
 
-	LightInfo lightInfo = getWorldLightInfo();
-
-	if (lightChange) {
-		for ([[maybe_unused]] const auto &[mapPlayerId, mapPlayer] : getPlayers()) {
-			mapPlayer->sendWorldLight(lightInfo);
-			mapPlayer->sendTibiaTime(lightHour);
-		}
-	} else {
-		for ([[maybe_unused]] const auto &[mapPlayerId, mapPlayer] : getPlayers()) {
-			mapPlayer->sendTibiaTime(lightHour);
-		}
-	}
-	if (currentLightState != lightState) {
-		currentLightState = lightState;
-		for (const auto &[eventName, globalEvent] : g_globalEvents().getEventMap(GLOBALEVENT_PERIODCHANGE)) {
-			globalEvent->executePeriodChange(lightState, lightInfo);
-		}
-	}
+	broadcastLight(lightChange, true);
 }
 
 ItemClassification* Game::getItemsClassification(uint8_t id, bool create) {

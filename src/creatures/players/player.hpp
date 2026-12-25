@@ -1183,6 +1183,9 @@ public:
 	void sendCyclopediaMapSetDiscoveryArea(uint16_t subAreaId, bool active, uint8_t poiTarget, const std::vector<std::pair<Position, uint8_t>> &points) const;
 	void resetAllWeaponProficiencyPerks(const uint16_t itemId);
 	void applyEquippedWeaponProficiency(const uint16_t itemId);
+	bool isWeaponProficiencyItemEquipped(const uint16_t itemId) const;
+	void applyWeaponProficiencyIfEquipped(const uint16_t itemId);
+	void setWeaponProficiencyActivePerks(const uint16_t itemId, const std::vector<std::pair<uint8_t, uint8_t>> &perks);
 	void removeEquippedWeaponProficiency(const uint16_t itemId);
 	void sendWeaponProficiencyExperience(const uint16_t itemId, const uint32_t addProficiencyExperience);
 	// 15.25 (sommerrelease26) SHAPE handlers + helpers (see CLIENT_15.25_e2a4a1_PORT.md §7.5 / §8).
@@ -1351,6 +1354,11 @@ public:
 	void updateImpactTracker(CombatType_t type, int32_t amount) const;
 
 	void updateInputAnalyzer(CombatType_t type, int32_t amount, const std::string &target) const;
+
+	void markManagedItemActivity();
+	bool isManagedItemBatchActive() const;
+	void scheduleBatchInventoryUpdate();
+	void executeBatchInventoryUpdate();
 
 	void createLeaderTeamFinder(NetworkMessage &msg) const;
 	void sendLeaderTeamFinder(bool reset) const;
@@ -1919,6 +1927,9 @@ private:
 	int64_t nextRingAction = 0;
 	int64_t nextMarketAction = 0;
 	int64_t lastQuickLootNotification = 0;
+	int64_t m_lastManagedItemActivity = 0;
+	bool m_batchInventoryUpdateScheduled = false;
+	bool m_skillsDirty = false;
 	int64_t lastWalking = 0;
 	uint64_t asyncOngoingTasks = 0;
 

@@ -1181,7 +1181,7 @@ void Player::addSkillAdvance(skills_t skill, uint64_t count) {
 	}
 
 	if (sendUpdateSkills) {
-		sendSkills();
+		m_skillsDirty = true;
 		sendStats();
 	}
 }
@@ -1765,6 +1765,37 @@ void Player::updateImpactTracker(CombatType_t type, int32_t amount) const {
 void Player::updateInputAnalyzer(CombatType_t type, int32_t amount, const std::string &target) const {
 	if (client) {
 		client->sendUpdateInputAnalyzer(type, amount, target);
+	}
+}
+
+void Player::markManagedItemActivity() {
+	m_lastManagedItemActivity = OTSYS_TIME();
+}
+
+bool Player::isManagedItemBatchActive() const {
+	return m_lastManagedItemActivity != 0 && (OTSYS_TIME() - m_lastManagedItemActivity) < 500;
+}
+
+void Player::scheduleBatchInventoryUpdate() {
+	m_batchInventoryUpdateScheduled = true;
+}
+
+void Player::executeBatchInventoryUpdate() {
+	if (!m_batchInventoryUpdateScheduled) {
+		return;
+	}
+	m_batchInventoryUpdateScheduled = false;
+
+	updateInventoryWeight();
+	updateItemsLight();
+	sendInventoryIds();
+	sendStats();
+
+	for (const auto &[containerId, containerInfo] : openContainers) {
+		const auto &container = containerInfo.container;
+		if (container && container->getTopParent() == getPlayer()) {
+			onSendContainer(container);
+		}
 	}
 }
 
@@ -3621,7 +3652,7 @@ void Player::addManaSpent(uint64_t amount) {
 
 	if (sendUpdateStats) {
 		sendStats();
-		sendSkills();
+		m_skillsDirty = true;
 	}
 }
 
@@ -3636,7 +3667,7 @@ void Player::addExperience(const std::shared_ptr<Creature> &target, uint64_t exp
 		return;
 	}
 
-	g_callbacks().executeCallback(EventCallback_t::playerOnGainExperience, &EventCallback::playerOnGainExperience, getPlayer(), target, std::ref(exp), std::ref(rawExp));
+	g_callbacks().executeCallback<EventCallback_t::playerOnGainExperience>(getPlayer(), target, std::ref(exp), std::ref(rawExp));
 
 	g_events().eventPlayerOnGainExperience(static_self_cast<Player>(), target, exp, rawExp);
 	if (exp == 0) {
@@ -3939,6 +3970,9 @@ BlockType_t Player::blockHit(const std::shared_ptr<Creature> &attacker, const Co
 	}
 
 	if (damage > 0) {
+		const bool multiplyElementalProtection = g_configManager().getBoolean(MULTIPLY_ELEMENTAL_PROTECTION);
+		int32_t additiveAbsorbPercent = 0;
+
 		for (int32_t slot = CONST_SLOT_FIRST; slot <= CONST_SLOT_LAST; ++slot) {
 			if (!isItemAbilityEnabled(static_cast<Slots_t>(slot))) {
 				continue;
@@ -3958,7 +3992,11 @@ BlockType_t Player::blockHit(const std::shared_ptr<Creature> &attacker, const Co
 				const int16_t &imbuementAbsorbPercent = imbuementInfo.imbuement->absorbPercent[combatTypeToIndex(combatType)];
 
 				if (imbuementAbsorbPercent != 0) {
-					damage -= std::ceil(damage * (imbuementAbsorbPercent / 100.));
+					if (multiplyElementalProtection) {
+						damage -= std::ceil(damage * (imbuementAbsorbPercent / 100.));
+					} else {
+						additiveAbsorbPercent += imbuementAbsorbPercent;
+					}
 				}
 			}
 
@@ -3987,7 +4025,11 @@ BlockType_t Player::blockHit(const std::shared_ptr<Creature> &attacker, const Co
 				}
 
 				if (totalAbsorbPercent != 0) {
-					damage -= std::round(damage * (totalAbsorbPercent / 100.0));
+					if (multiplyElementalProtection) {
+						damage -= std::round(damage * (totalAbsorbPercent / 100.0));
+					} else {
+						additiveAbsorbPercent += totalAbsorbPercent;
+					}
 
 					const auto charges = item->getAttribute<uint16_t>(ItemAttribute_t::CHARGES);
 					if (charges != 0) {
@@ -3995,6 +4037,12 @@ BlockType_t Player::blockHit(const std::shared_ptr<Creature> &attacker, const Co
 					}
 				}
 			}
+		}
+
+		// Additive mode: items + imbuements are summed and applied once
+		if (!multiplyElementalProtection && additiveAbsorbPercent != 0) {
+			additiveAbsorbPercent = std::clamp<int32_t>(additiveAbsorbPercent, g_configManager().getNumber(MIN_ELEMENTAL_RESISTANCE), 100);
+			damage -= static_cast<int32_t>(std::round(damage * (additiveAbsorbPercent / 100.0)));
 		}
 
 		// Vocation absorb
@@ -5838,6 +5886,9 @@ void Player::updateDamageReductionFromItemAbility(
 }
 
 double_t Player::calculateDamageReduction(double_t currentTotal, int16_t resistance) const {
+	if (!g_configManager().getBoolean(MULTIPLY_ELEMENTAL_PROTECTION)) {
+		return currentTotal + resistance;
+	}
 	return (100 - currentTotal) / 100.0 * resistance + currentTotal;
 }
 
@@ -8681,6 +8732,15 @@ void Player::onThink(uint32_t interval) {
 
 	sendPing();
 
+	if (m_batchInventoryUpdateScheduled) {
+		executeBatchInventoryUpdate();
+	}
+
+	if (m_skillsDirty) {
+		m_skillsDirty = false;
+		sendSkills();
+	}
+
 	MessageBufferTicks += interval;
 	if (MessageBufferTicks >= 1500) {
 		MessageBufferTicks = 0;
@@ -8736,15 +8796,23 @@ void Player::postAddNotification(const std::shared_ptr<Thing> &thing, const std:
 			requireListUpdate = oldParent != getPlayer();
 		}
 
-		updateInventoryWeight();
-		updateItemsLight();
-		sendInventoryIds();
-		sendStats();
+		if (isManagedItemBatchActive()) {
+			scheduleBatchInventoryUpdate();
+		} else {
+			updateInventoryWeight();
+			updateItemsLight();
+			sendInventoryIds();
+			sendStats();
+		}
 	}
 
 	if (const auto &item = thing->getItem()) {
 		if (const auto &container = item->getContainer()) {
-			onSendContainer(container);
+			if (isManagedItemBatchActive()) {
+				scheduleBatchInventoryUpdate();
+			} else {
+				onSendContainer(container);
+			}
 		}
 
 		if (shopOwner && !scheduledSaleUpdate && requireListUpdate) {
@@ -8812,10 +8880,14 @@ void Player::postRemoveNotification(const std::shared_ptr<Thing> &thing, const s
 			requireListUpdate = copyNewParent != getPlayer();
 		}
 
-		updateInventoryWeight();
-		updateItemsLight();
-		sendInventoryIds();
-		sendStats();
+		if (isManagedItemBatchActive()) {
+			scheduleBatchInventoryUpdate();
+		} else {
+			updateInventoryWeight();
+			updateItemsLight();
+			sendInventoryIds();
+			sendStats();
+		}
 	}
 
 	if (const auto &item = copyThing->getItem()) {
@@ -8825,7 +8897,11 @@ void Player::postRemoveNotification(const std::shared_ptr<Thing> &thing, const s
 			if (container->isRemoved() || !Position::areInRange<1, 1, 0>(getPosition(), container->getPosition())) {
 				autoCloseContainers(container);
 			} else if (container->getTopParent() == getPlayer()) {
-				onSendContainer(container);
+				if (isManagedItemBatchActive()) {
+					scheduleBatchInventoryUpdate();
+				} else {
+					onSendContainer(container);
+				}
 			} else if (const auto &topContainer = std::dynamic_pointer_cast<Container>(container->getTopParent())) {
 				if (const auto &depotChest = std::dynamic_pointer_cast<DepotChest>(topContainer)) {
 					bool isOwner = false;
@@ -13433,7 +13509,7 @@ void Player::modifyWeaponProficiencySlot(const uint16_t itemId, const uint8_t pr
 	removeForgeDusts(cost);
 	// Rank 0 is the catalogue's base magnitude; Refine raises it up to rank 10.
 	proficiency.modifiedSlots.push_back({ storedLevel, storedPosition, rolled.front(), 0 });
-	applyEquippedWeaponProficiency(itemId);
+	applyWeaponProficiencyIfEquipped(itemId);
 	sendWeaponProficiencyInfo(itemId);
 }
 
@@ -13475,7 +13551,7 @@ void Player::refineWeaponProficiencySlot(const uint16_t itemId, const uint8_t pr
 	}
 	removeForgeDusts(refineCost);
 	++slot->value;
-	applyEquippedWeaponProficiency(itemId);
+	applyWeaponProficiencyIfEquipped(itemId);
 	sendWeaponProficiencyInfo(itemId);
 }
 
@@ -13515,7 +13591,7 @@ void Player::maximiseWeaponProficiencySlot(const uint16_t itemId, const uint8_t 
 		return;
 	}
 	slot->value = MAX_RANK;
-	applyEquippedWeaponProficiency(itemId);
+	applyWeaponProficiencyIfEquipped(itemId);
 	sendWeaponProficiencyInfo(itemId);
 	sendResourceBalance(RESOURCE_LUNAR_ASCENSION_ORBS, getItemTypeCount(ITEM_LUNAR_ASCENSION_ORB));
 }
@@ -13541,7 +13617,7 @@ void Player::clearWeaponProficiencySlot(const uint16_t itemId, const uint8_t pro
 		sendTextMessage(MESSAGE_FAILURE, "That slot has not been modified.");
 		return;
 	}
-	applyEquippedWeaponProficiency(itemId);
+	applyWeaponProficiencyIfEquipped(itemId);
 	sendWeaponProficiencyInfo(itemId);
 }
 
@@ -13613,7 +13689,7 @@ void Player::pickReshapeWeaponProficiencyOffer(const uint16_t itemId, const uint
 	proficiency.pendingReshapeOffers.clear();
 	proficiency.pendingReshapeLevel = 0;
 	proficiency.pendingReshapePosition = 0;
-	applyEquippedWeaponProficiency(itemId);
+	applyWeaponProficiencyIfEquipped(itemId);
 	sendWeaponProficiencyInfo(itemId);
 }
 
@@ -13624,6 +13700,55 @@ void Player::resetAllWeaponProficiencyPerks(const uint16_t itemId) {
 	}
 
 	it->second.activePerks.clear();
+}
+
+bool Player::isWeaponProficiencyItemEquipped(const uint16_t itemId) const {
+	for (const auto slot : { CONST_SLOT_LEFT, CONST_SLOT_RIGHT }) {
+		const auto &item = getInventoryItem(slot);
+		if (item && item->getID() == itemId) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void Player::applyWeaponProficiencyIfEquipped(const uint16_t itemId) {
+	if (isWeaponProficiencyItemEquipped(itemId)) {
+		applyEquippedWeaponProficiency(itemId);
+	}
+}
+
+void Player::setWeaponProficiencyActivePerks(const uint16_t itemId, const std::vector<std::pair<uint8_t, uint8_t>> &perks) {
+	// Never create a proficiency entry from a client request
+	auto it = weaponProficiencies.find(itemId);
+	if (it == weaponProficiencies.end() || !Item::items[itemId].proficiencyId) {
+		return;
+	}
+
+	const WeaponProficiencyStruct* proficiencyData = g_proficiencies().getProficiencyByItemId(itemId);
+	if (!proficiencyData) {
+		return;
+	}
+
+	std::vector<WeaponProficiencyPerk> activePerks;
+	activePerks.reserve(perks.size());
+	for (const auto &[level, position] : perks) {
+		// Wire values are 0-based, the tree and the stored perks are 1-based
+		if (level >= proficiencyData->proficiencyDataLevel.size() || position >= proficiencyData->proficiencyDataLevel[level].proficiencyDataPerks.size()) {
+			return;
+		}
+		const auto storedLevel = static_cast<uint8_t>(level + 1);
+		const bool levelTaken = std::ranges::any_of(activePerks, [storedLevel](const WeaponProficiencyPerk &perk) {
+			return perk.proficiencyLevel == storedLevel;
+		});
+		if (levelTaken) {
+			return;
+		}
+		activePerks.push_back({ storedLevel, static_cast<uint8_t>(position + 1) });
+	}
+
+	it->second.activePerks = std::move(activePerks);
+	applyWeaponProficiencyIfEquipped(itemId);
 }
 
 void Player::applyEquippedWeaponProficiency(const uint16_t itemId) {

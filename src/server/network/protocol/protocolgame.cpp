@@ -267,6 +267,9 @@ namespace {
 	void calculateAbsorbValues(const std::shared_ptr<Player> &player, NetworkMessage &msg, uint8_t &combats, bool fromPlayerSkills = false) {
 		alignas(16) uint16_t damageModifiers[COMBAT_COUNT] = { 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000 };
 
+		const bool multiplyElementalProtection = g_configManager().getBoolean(MULTIPLY_ELEMENTAL_PROTECTION);
+		int32_t additiveAbsorb[COMBAT_COUNT] = {};
+
 		for (int32_t slot = CONST_SLOT_FIRST; slot <= CONST_SLOT_LAST; ++slot) {
 			if (!player->isItemAbilityEnabled(static_cast<Slots_t>(slot))) {
 				continue;
@@ -283,7 +286,11 @@ namespace {
 			}
 
 			for (uint16_t i = 0; i < COMBAT_COUNT; ++i) {
-				damageModifiers[i] *= (std::floor(100. - itemType.abilities->absorbPercent[i]) / 100.);
+				if (multiplyElementalProtection) {
+					damageModifiers[i] *= (std::floor(100. - itemType.abilities->absorbPercent[i]) / 100.);
+				} else {
+					additiveAbsorb[i] += itemType.abilities->absorbPercent[i];
+				}
 			}
 
 			uint8_t imbuementSlots = itemType.imbuementSlot;
@@ -307,9 +314,20 @@ namespace {
 
 						g_logger().debug("[cyclopedia damage reduction] imbued item {}, reduced {} percent, for element {}", item->getName(), imbuementAbsorbPercent, combatTypeToName(indexToCombatType(combat)));
 
-						damageModifiers[combat] *= (std::floor(100. - imbuementAbsorbPercent) / 100.);
+						if (multiplyElementalProtection) {
+							damageModifiers[combat] *= (std::floor(100. - imbuementAbsorbPercent) / 100.);
+						} else {
+							additiveAbsorb[combat] += imbuementAbsorbPercent;
+						}
 					}
 				}
+			}
+		}
+
+		if (!multiplyElementalProtection) {
+			const int32_t minResistance = g_configManager().getNumber(MIN_ELEMENTAL_RESISTANCE);
+			for (uint16_t i = 0; i < COMBAT_COUNT; ++i) {
+				damageModifiers[i] = static_cast<uint16_t>(10000 - 100 * std::clamp<int32_t>(additiveAbsorb[i], minResistance, 100));
 			}
 		}
 
@@ -3807,10 +3825,10 @@ void ProtocolGame::sendResourceBalance(Resource_t resourceType) {
 			value = player->getItemTypeCount(player->getVocation()->getWheelGemId(WheelGemQuality_t::Greater));
 			break;
 		case RESOURCE_LESSER_FRAGMENT:
-			value = player->getItemTypeCount(ITEM_LESSER_FRAGMENT);
+			value = player->getItemTypeCount(ITEM_LESSER_FRAGMENT) + player->getStashItemCount(ITEM_LESSER_FRAGMENT);
 			break;
 		case RESOURCE_GREATER_FRAGMENT:
-			value = player->getItemTypeCount(ITEM_GREATER_FRAGMENT);
+			value = player->getItemTypeCount(ITEM_GREATER_FRAGMENT) + player->getStashItemCount(ITEM_GREATER_FRAGMENT);
 			break;
 		case RESOURCE_BOUNTY_POINTS:
 			value = player->getBountyPoints();
@@ -12081,18 +12099,17 @@ void ProtocolGame::parseWeaponProficiency(NetworkMessage &msg) {
 	} else if (type == WEAPON_PROFICIENCY_APPLY_PERKS) {
 		const uint16_t itemId = msg.get<uint16_t>();
 
-		auto &proficiency = player->weaponProficiencies[itemId];
-		proficiency.activePerks.clear();
-
 		const uint8_t sizeActivePerksList = msg.getByte();
-		for (uint8_t i = 0; i < sizeActivePerksList; i++) {
+
+		std::vector<std::pair<uint8_t, uint8_t>> perks;
+		perks.reserve(sizeActivePerksList);
+		for (uint8_t i = 0; i < sizeActivePerksList && msg.canRead(2); i++) {
 			const uint8_t proficiencyLevel = msg.getByte();
 			const uint8_t perkPosition = msg.getByte();
-
-			proficiency.activePerks.push_back({ static_cast<uint8_t>(proficiencyLevel + 1), static_cast<uint8_t>(perkPosition + 1) });
+			perks.emplace_back(proficiencyLevel, perkPosition);
 		}
 
-		player->applyEquippedWeaponProficiency(itemId);
+		player->setWeaponProficiencyActivePerks(itemId, perks);
 
 	} else if (type == WEAPON_PROFICIENCY_MODIFY_SLOT) {
 		const uint16_t itemId = msg.get<uint16_t>();
